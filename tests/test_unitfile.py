@@ -31,7 +31,7 @@ def test_unitfile():
 \tReadWritePaths=-/etc/kudu
 \tReadWritePaths=/usr/odp/
 \tLogsDirectory=kudu
-\tRuntimeDirectory=kudu
+\tRuntimeDirectory=kudu-master
 \tLockPersonality=yes
 \tProtectKernelModules=yes
 \tProtectKernelTunables=yes

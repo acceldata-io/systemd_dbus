@@ -17,7 +17,7 @@ under the License.
 """
 from __future__ import print_function
 
-__lazy_imports__ = ["logging", "os", "re", "subprocess", "sys", "threading", "warnings"]
+__lazy_imports__ = ["logging", "os", "re", "subprocess", "sys", "threading", "time", "warnings"]
 
 import logging
 import os
@@ -26,6 +26,7 @@ import subprocess
 import sys
 import syslog
 import threading
+import time
 import warnings
 
 from systemd_dbus import _sdbus
@@ -54,6 +55,28 @@ _DBUS_METHODS = {
 
 class SystemdError(Exception):
     pass
+
+
+# time.monotonic does not exist on Python 2
+_now = getattr(time, "monotonic", time.time)
+
+# Defaults of start/stop/restart(wait=True): systemd's own start and stop timeouts are 90 s each
+DEFAULT_START_TIMEOUT = 120
+DEFAULT_STOP_TIMEOUT = 120
+# How long a started unit must stay active. A Type=simple service counts as started as soon as its process is
+# forked, so a failure before or right after exec (bad ExecStart, 226/NAMESPACE, a crash on start) only shows a
+# moment later
+DEFAULT_SETTLE = 3
+_POLL_INTERVAL = 0.5
+# Properties read while waiting, with their D-Bus interface and type, in this order. Each is a separate call, so the
+# timestamp of the run comes first: the state read after it belongs to that run or a later one, never an earlier one
+_STATE_PROPERTIES = (
+    ("InactiveExitTimestampMonotonic", "org.freedesktop.systemd1.Unit", "t"),
+    ("ActiveState", "org.freedesktop.systemd1.Unit", "s"),
+    ("SubState", "org.freedesktop.systemd1.Unit", "s"),
+    ("Result", "org.freedesktop.systemd1.Service", "s"),
+    ("ExecMainStatus", "org.freedesktop.systemd1.Service", "i"),
+)
 
 class SystemdManager:
     _dbus_available = False
@@ -280,17 +303,104 @@ class SystemdManager:
                     "systemctl daemon-reload failed: {}".format(stderr.decode().strip())
                 )
 
-    def start(self, unit_name):
-        """Start a systemd unit. The .service suffix is optional."""
+    def start(self, unit_name, wait=True, timeout=DEFAULT_START_TIMEOUT, settle=DEFAULT_SETTLE):
+        """Start a systemd unit. The .service suffix is optional.
+
+        Over D-Bus, StartUnit only queues a job. With wait (the default) this returns once the unit has started and
+        stayed active for `settle` seconds, and raises SystemdError when it fails, or has not started within
+        `timeout` seconds. With wait=False it returns as soon as the job is queued."""
+        unit_name = _service(unit_name)
+        before = self._unit_state(unit_name) if wait else None
         self._call("start_unit", unit_name)
+        if wait and before["ActiveState"] not in ("active", "reloading"):
+            # an active unit is left alone by StartUnit: nothing to wait for
+            self._wait_started(unit_name, before, "start", timeout, settle)
 
-    def stop(self, unit_name):
-        """Stop a systemd unit. The .service suffix is optional."""
+    def stop(self, unit_name, wait=True, timeout=DEFAULT_STOP_TIMEOUT):
+        """Stop a systemd unit. The .service suffix is optional.
+
+        With wait (the default) this returns once the unit is no longer running, and raises SystemdError when it
+        is still running after `timeout` seconds. With wait=False it returns as soon as the job is queued."""
+        unit_name = _service(unit_name)
         self._call("stop_unit", unit_name)
+        if wait:
+            self._wait_stopped(unit_name, timeout)
 
-    def restart(self, unit_name):
-        """Restart a systemd unit. The .service suffix is optional."""
+    def restart(self, unit_name, wait=True, timeout=DEFAULT_STOP_TIMEOUT + DEFAULT_START_TIMEOUT,
+                settle=DEFAULT_SETTLE):
+        """Restart a systemd unit. The .service suffix is optional. Waits like start()."""
+        unit_name = _service(unit_name)
+        before = self._unit_state(unit_name) if wait else None
         self._call("restart_unit", unit_name)
+        if wait:
+            self._wait_started(unit_name, before, "restart", timeout, settle)
+
+    def _unit_state(self, unit_name):
+        """ActiveState, SubState, InactiveExitTimestampMonotonic, Result and ExecMainStatus of a unit, as strings."""
+        if self._dbus_available and self._bus is not None:
+            try:
+                return dict((name, str(_sdbus.get_unit_property_raw(self._bus, unit_name, interface, name, dbus_type)))
+                            for name, interface, dbus_type in _STATE_PROPERTIES)
+            except _sdbus.SystemdDBusError as e:
+                if _not_loaded(e):
+                    # systemd unloads inactive units nothing refers to: such a unit is inactive and never started
+                    return {"ActiveState": "inactive", "SubState": "dead", "InactiveExitTimestampMonotonic": "0",
+                            "Result": "", "ExecMainStatus": ""}
+                raise SystemdError("Failed to read the state of {!r}: {}".format(unit_name, e))
+        args = ["--no-pager"]
+        for name, _, _ in _STATE_PROPERTIES:
+            args.append("--property=" + name)
+        raw = self._fallback_with_stdout("show", unit_name, additional_args=args, timeout=10)
+        if isinstance(raw, bytes):
+            raw = raw.decode()
+        state = dict((name, "") for name, _, _ in _STATE_PROPERTIES)
+        for line in raw.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                if key in state:
+                    state[key] = value.strip()
+        return state
+
+    def _wait_started(self, unit_name, before, verb, timeout, settle):
+        """Wait until the unit has left the inactive state it was in before the request (systemd sets a new
+        InactiveExitTimestamp) and then stayed active for `settle` seconds."""
+        deadline = _now() + timeout
+        active_since = None
+        while True:
+            state = self._unit_state(unit_name)
+            started = state["InactiveExitTimestampMonotonic"] != before["InactiveExitTimestampMonotonic"]
+            active_state = state["ActiveState"]
+            if started and active_state == "inactive" and state["Result"] == "success":
+                return  # a oneshot unit that has done its work
+            if started and active_state in ("failed", "inactive"):
+                raise SystemdError(
+                    "{} failed to {}: ActiveState={}, Result={}, ExecMainStatus={}. See: journalctl -u {}".format(
+                        unit_name, verb, active_state, state["Result"] or "-", state["ExecMainStatus"] or "-",
+                        unit_name))
+            if started and active_state == "active":
+                if active_since is None:
+                    active_since = _now()
+                if _now() - active_since >= settle:
+                    return
+            else:
+                active_since = None
+            if _now() >= deadline:
+                raise SystemdError(
+                    "{} did not {} within {} seconds: ActiveState={}, SubState={}. See: journalctl -u {}".format(
+                        unit_name, verb, timeout, active_state, state["SubState"], unit_name))
+            time.sleep(_POLL_INTERVAL)
+
+    def _wait_stopped(self, unit_name, timeout):
+        deadline = _now() + timeout
+        while True:
+            state = self._unit_state(unit_name)
+            if state["ActiveState"] in ("inactive", "failed"):
+                return
+            if _now() >= deadline:
+                raise SystemdError(
+                    "{} did not stop within {} seconds: ActiveState={}, SubState={}. See: journalctl -u {}".format(
+                        unit_name, timeout, state["ActiveState"], state["SubState"], unit_name))
+            time.sleep(_POLL_INTERVAL)
 
     def enable(self, unit_name):
         """Enable a systemd unit. Returns a list of (type, symlink, dest) changes made."""
@@ -353,6 +463,8 @@ class SystemdManager:
                 active_state = _sdbus.get_unit_property(self._bus, unit_name, "ActiveState")
                 return active_state == "active"
             except _sdbus.SystemdDBusError as e:
+                if _not_loaded(e):
+                    return False  # systemd unloads stopped units nothing refers to
                 raise SystemdError("Failed to get ActiveState for {!r}: {}".format(unit_name, e))
         else:
             return self._fallback_active(unit_name)
@@ -463,6 +575,15 @@ class SystemdManager:
         By default, it is set to LOG_INFO.
         """
         syslog.syslog(log_level, message)
+
+
+def _not_loaded(error):
+    """GetUnit answers NoSuchUnit ("Unit x.service not loaded.") for a unit systemd has not loaded or has unloaded."""
+    return "not loaded" in str(error) or "NoSuchUnit" in str(error)
+
+
+def _service(unit_name):
+    return unit_name if unit_name.endswith(".service") else "{}.service".format(unit_name)
 
 
 def _run_with_timeout(cmd, timeout):
