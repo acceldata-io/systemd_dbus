@@ -32,6 +32,10 @@ print(manager.version())
 manager.start("kudu-master.service")
 manager.stop("kudu-master")
 manager.restart("kudu-master.service")
+# start/restart return once the unit has started and stayed active for `settle` seconds (default 3), stop once it is
+# down; they raise SystemdError if it failed or timed out. wait=False only queues the job.
+manager.start("kudu-master", timeout=120, settle=3)
+manager.stop("kudu-master", wait=False)
 
 manager.active("kudu-master") # returns True or False
 
@@ -189,7 +193,8 @@ are to make usage simpler, some of which are to improve security.
 The most important options to verify work with your service are the following:
 
 1. ReadWritePaths - Controls which paths the service can write to.
-2. RuntimeDirectory (If needed)
+2. RuntimeDirectory (If needed). By default each unit gets its own, named after the unit: systemd deletes it when
+   the unit stops, so units sharing one would remove it from under each other
 3. ProtectHome - Prevents writing to the user's home directory.
 4. PrivateTmp - Prevents other services from reading tmp files made by this service
 
