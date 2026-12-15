@@ -270,7 +270,10 @@ class UnitFile:
         elif isinstance(runtime_dir, Sequence):
             runtime_directory = " ".join(runtime_dir) # pyright: ignore # noqa
         else:
-            runtime_directory = self.name
+            # One per unit: systemd deletes a unit's RuntimeDirectory when the unit stops, so a directory shared by
+            # the units of one service (kudu-master, kudu-tserver) vanishes while another of them is being started,
+            # which then fails with status 226/NAMESPACE
+            runtime_directory = self.unit_file[:-len(unit_type)]
 
         if unit_type == ".service":
             unit = [
